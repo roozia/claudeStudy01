@@ -32,7 +32,7 @@ public class WeatherController {
         String url = UriComponentsBuilder
                 .fromHttpUrl("https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst")
                 .queryParam("serviceKey", kmaServiceKey)
-                .queryParam("numOfRows", 100)
+                .queryParam("numOfRows", 300)
                 .queryParam("pageNo", 1)
                 .queryParam("dataType", "JSON")
                 .queryParam("base_date", baseDate)

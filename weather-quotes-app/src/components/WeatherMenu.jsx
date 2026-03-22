@@ -17,7 +17,10 @@ function WeatherMenu({ onClose }) {
   const [weatherTime, setWeatherTime] = useState('12:00');
   const [loading, setLoading] = useState(false);
   const [weather, setWeather] = useState(null);
+  const [forecasts, setForecasts] = useState([]);
   const [error, setError] = useState('');
+  const [addressQuery, setAddressQuery] = useState('');
+  const [addressError, setAddressError] = useState('');
 
   const initMap = useCallback(() => {
     if (mapInstanceRef.current || !mapRef.current) return;
@@ -33,7 +36,6 @@ function WeatherMenu({ onClose }) {
       const lng = e.coord.lng();
       setSelectedLat(lat);
       setSelectedLng(lng);
-
       if (markerRef.current) {
         markerRef.current.setPosition(e.coord);
       } else {
@@ -57,6 +59,46 @@ function WeatherMenu({ onClose }) {
     return () => clearTimeout(timer);
   }, [initMap]);
 
+  const moveToPosition = (lat, lng) => {
+    const coord = new naver.maps.LatLng(lat, lng);
+    setSelectedLat(lat);
+    setSelectedLng(lng);
+    mapInstanceRef.current.setCenter(coord);
+    mapInstanceRef.current.setZoom(14);
+    if (markerRef.current) {
+      markerRef.current.setPosition(coord);
+    } else {
+      markerRef.current = new naver.maps.Marker({
+        position: coord,
+        map: mapInstanceRef.current,
+      });
+    }
+  };
+
+  const searchAddress = () => {
+    if (!addressQuery.trim()) return;
+    setAddressError('');
+
+    if (typeof naver === 'undefined' || !naver.maps?.Service?.geocode) {
+      setAddressError('주소 검색 서비스를 사용할 수 없습니다.');
+      return;
+    }
+
+    naver.maps.Service.geocode({ query: addressQuery }, (status, response) => {
+      if (status !== naver.maps.Service.Status.OK) {
+        setAddressError('주소를 찾을 수 없습니다.');
+        return;
+      }
+      const addresses = response.v2?.addresses;
+      if (!addresses || addresses.length === 0) {
+        setAddressError('검색 결과가 없습니다.');
+        return;
+      }
+      const result = addresses[0];
+      moveToPosition(parseFloat(result.y), parseFloat(result.x));
+    });
+  };
+
   const fetchWeather = async () => {
     if (!weatherDate || !weatherTime) {
       setError('날짜와 시간을 선택해주세요.');
@@ -70,6 +112,7 @@ function WeatherMenu({ onClose }) {
     setLoading(true);
     setError('');
     setWeather(null);
+    setForecasts([]);
 
     try {
       const grid = convertToGrid(selectedLat, selectedLng);
@@ -86,7 +129,6 @@ function WeatherMenu({ onClose }) {
       }
 
       const url = `/api/weather?baseDate=${baseDate}&baseTime=${baseTime}&nx=${grid.nx}&ny=${grid.ny}`;
-
       const response = await fetch(url);
       const data = await response.json();
 
@@ -95,37 +137,62 @@ function WeatherMenu({ onClose }) {
       }
 
       const items = data.response?.body?.items?.item || [];
-      let temp = null, sky = '-', pty = '-', reh = '-', wsd = '-';
 
+      const parseSky = (v) => {
+        const c = parseInt(v);
+        if (c === 1) return { text: '맑음', emoji: '☀️' };
+        if (c === 3) return { text: '구름많음', emoji: '⛅' };
+        return { text: '흐림', emoji: '☁️' };
+      };
+      const parsePty = (v) => {
+        const c = parseInt(v);
+        if (c === 0) return null;
+        if (c === 1) return { text: '비', emoji: '🌧️' };
+        if (c === 2) return { text: '비/눈', emoji: '🌨️' };
+        if (c === 3) return { text: '눈', emoji: '❄️' };
+        if (c === 4) return { text: '소나기', emoji: '🌦️' };
+        return null;
+      };
+
+      // 시간대별로 그룹핑
+      const slotMap = {};
       items.forEach((item) => {
-        if (item.category === 'TMP') temp = item.fcstValue;
-        if (item.category === 'SKY') {
-          const code = parseInt(item.fcstValue);
-          if (code === 1) sky = '맑음';
-          else if (code === 3) sky = '구름많음';
-          else if (code === 4) sky = '흐림';
-        }
-        if (item.category === 'PTY') {
-          const code = parseInt(item.fcstValue);
-          if (code === 0) pty = '없음';
-          else if (code === 1) pty = '비';
-          else if (code === 2) pty = '비/눈';
-          else if (code === 3) pty = '눈';
-          else if (code === 4) pty = '소나기';
-        }
-        if (item.category === 'REH') reh = item.fcstValue + '%';
-        if (item.category === 'WSD') wsd = item.fcstValue + 'm/s';
+        const key = `${item.fcstDate}${item.fcstTime}`;
+        if (!slotMap[key]) slotMap[key] = { date: item.fcstDate, time: item.fcstTime };
+        if (item.category === 'TMP') slotMap[key].temp = item.fcstValue;
+        if (item.category === 'SKY') slotMap[key].sky = parseSky(item.fcstValue);
+        if (item.category === 'PTY') slotMap[key].pty = parsePty(item.fcstValue);
+        if (item.category === 'REH') slotMap[key].reh = item.fcstValue;
+        if (item.category === 'WSD') slotMap[key].wsd = item.fcstValue;
+        if (item.category === 'POP') slotMap[key].pop = item.fcstValue;
       });
 
+      const sortedSlots = Object.values(slotMap)
+        .filter((s) => s.temp)
+        .sort((a, b) => `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`));
+
+      // 선택 시간과 가장 가까운 슬롯을 현재 날씨로
+      const targetKey = `${baseDate}${String(hour).padStart(2, '0')}00`;
+      let currentIdx = 0;
+      for (let i = 0; i < sortedSlots.length; i++) {
+        if (`${sortedSlots[i].date}${sortedSlots[i].time}` >= targetKey) {
+          currentIdx = i;
+          break;
+        }
+      }
+
+      const cur = sortedSlots[currentIdx];
       setWeather({
         grid,
-        temp,
-        sky,
-        pty,
-        reh,
-        wsd,
-        recommendation: temp !== null ? getShoppingRecommendation(temp) : null,
+        baseDate,
+        temp: cur?.temp ?? null,
+        sky: cur?.pty ? cur.pty.text : (cur?.sky?.text ?? '-'),
+        pty: cur?.pty ? cur.pty.text : '없음',
+        reh: cur?.reh ? cur.reh + '%' : '-',
+        wsd: cur?.wsd ? cur.wsd + 'm/s' : '-',
+        recommendation: cur?.temp ? getShoppingRecommendation(cur.temp) : null,
       });
+      setForecasts(sortedSlots.slice(currentIdx + 1, currentIdx + 7));
     } catch (err) {
       setError(`날씨 정보를 가져오는데 실패했습니다: ${err.message}`);
     } finally {
@@ -178,6 +245,29 @@ function WeatherMenu({ onClose }) {
               className="px-4 py-3 border border-gray-600 rounded-lg bg-gray-800 text-white focus:outline-none focus:border-accent"
             />
           </div>
+        </div>
+
+        {/* 주소 검색 */}
+        <div className="mb-3">
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={addressQuery}
+              onChange={(e) => setAddressQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && searchAddress()}
+              placeholder="주소를 입력하세요 (예: 서울시 강남구)"
+              className="flex-1 px-4 py-3 border border-gray-600 rounded-lg bg-gray-800 text-white placeholder-gray-500 focus:outline-none focus:border-accent"
+            />
+            <button
+              onClick={searchAddress}
+              className="px-5 py-3 bg-accent rounded-lg text-white hover:opacity-90 transition-opacity cursor-pointer flex items-center gap-1"
+            >
+              <Search size={18} />
+            </button>
+          </div>
+          {addressError && (
+            <p className="mt-1.5 text-sm text-red-400">{addressError}</p>
+          )}
         </div>
 
         {/* 지도 안내 */}
@@ -246,6 +336,42 @@ function WeatherMenu({ onClose }) {
                 <span className="px-4 py-2 bg-white/10 rounded-full text-sm">풍속: {weather.wsd}</span>
               </div>
             </div>
+
+            {/* 시간별 예보 */}
+            {forecasts.length > 0 && (
+              <motion.div
+                className="mt-5 p-5 bg-gradient-to-br from-[#1a1a2e] to-[#16213e] rounded-2xl"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.1 }}
+              >
+                <h3 className="text-sm text-gray-400 mb-4">시간별 예보</h3>
+                <div className="flex gap-3 overflow-x-auto pb-1">
+                  {forecasts.map((slot) => {
+                    const isNextDay = slot.date !== weather.baseDate;
+                    const timeLabel = `${slot.time.slice(0, 2)}:00`;
+                    const dateLabel = isNextDay
+                      ? `${slot.date.slice(4, 6)}/${slot.date.slice(6, 8)}`
+                      : '오늘';
+                    const emoji = slot.pty ? slot.pty.emoji : (slot.sky?.emoji ?? '🌤️');
+                    return (
+                      <div
+                        key={`${slot.date}${slot.time}`}
+                        className="flex flex-col items-center gap-1.5 min-w-[64px] p-3 bg-white/5 rounded-xl text-center"
+                      >
+                        <span className="text-xs text-gray-400">{dateLabel}</span>
+                        <span className="text-xs text-gray-300">{timeLabel}</span>
+                        <span className="text-2xl">{emoji}</span>
+                        <span className="text-sm font-semibold">{slot.temp}°</span>
+                        {slot.pop && parseInt(slot.pop) > 0 && (
+                          <span className="text-xs text-blue-400">{slot.pop}%</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
 
             {/* 쇼핑 추천 */}
             {weather.recommendation && (
